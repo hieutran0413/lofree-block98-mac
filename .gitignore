@@ -1,0 +1,15 @@
+# Build outputs
+/rust/target/
+/macos/.build/
+/macos/.swiftpm/
+/dist/
+/re_research/
+**/*.xcuserstate
+**/*.DS_Store
+.DS_Store
+
+# Editor / temporary
+.vscode/
+.idea/
+*.log
+*.tmp

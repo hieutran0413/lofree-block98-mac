@@ -1,0 +1,4 @@
+module CBlock98FFI {
+    header "block98_ffi.h"
+    export *
+}

@@ -1,0 +1,11 @@
+[package]
+name = "block98-hid"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+block98-protocol = { path = "../block98-protocol" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

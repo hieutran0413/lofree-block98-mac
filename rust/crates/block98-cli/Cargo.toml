@@ -1,0 +1,10 @@
+[package]
+name = "block98-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+block98-protocol = { path = "../block98-protocol" }
+block98-hid = { path = "../block98-hid" }
+serde_json.workspace = true
