@@ -3,6 +3,129 @@ import Foundation
 import Observation
 import ServiceManagement
 
+enum Block98LaunchAgentManager {
+    static let agentLabel = "com.lofree.block98studio.driver"
+    static let legacyAgentLabel = "com.lofree.block98studio.agent"
+
+    static var plistURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/LaunchAgents", isDirectory: true)
+            .appendingPathComponent("\(agentLabel).plist")
+    }
+
+    static var legacyPlistURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/LaunchAgents", isDirectory: true)
+            .appendingPathComponent("\(legacyAgentLabel).plist")
+    }
+
+    static func resolvedDriverExecutablePath() -> String? {
+        let bundled = Bundle.main.bundleURL
+            .appendingPathComponent("Contents/MacOS/Block98Driver")
+        if FileManager.default.isExecutableFile(atPath: bundled.path) {
+            return bundled.path
+        }
+        let installed = "/Applications/Block98Studio.app/Contents/MacOS/Block98Driver"
+        return FileManager.default.isExecutableFile(atPath: installed) ? installed : nil
+    }
+
+    static var isAgentConfigured: Bool {
+        FileManager.default.fileExists(atPath: plistURL.path)
+    }
+
+    static func sync(runAtLogin: Bool, runNow: Bool) {
+        let uid = String(getuid())
+        let domainTarget = "gui/\(uid)"
+        let serviceTarget = "\(domainTarget)/\(agentLabel)"
+        let legacyTarget = "\(domainTarget)/\(legacyAgentLabel)"
+
+        // Remove legacy SMAppService item and legacy 79MB Block98Studio --background agent if present.
+        if SMAppService.mainApp.status == .enabled {
+            try? SMAppService.mainApp.unregister()
+        }
+        if FileManager.default.fileExists(atPath: legacyPlistURL.path) {
+            _ = runLaunchctl(["bootout", legacyTarget])
+            try? FileManager.default.removeItem(at: legacyPlistURL)
+        }
+
+        if runAtLogin || runNow {
+            guard let execPath = resolvedDriverExecutablePath() else { return }
+            try? FileManager.default.createDirectory(
+                at: plistURL.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            let desiredArgs = [execPath]
+            let desiredAssociated = ["com.lofree.block98studio"]
+            let desiredKeepAlive = ["SuccessfulExit": false]
+            let currentPlist = NSDictionary(contentsOf: plistURL) as? [String: Any]
+            let currentArgs = currentPlist?["ProgramArguments"] as? [String]
+            let currentKeepAlive = currentPlist?["KeepAlive"] as? [String: Bool]
+            let currentAssociated = currentPlist?["AssociatedBundleIdentifiers"] as? [String]
+            let currentRunAtLoad = currentPlist?["RunAtLoad"] as? Bool
+
+            if currentArgs != desiredArgs
+                || currentKeepAlive != desiredKeepAlive
+                || currentAssociated != desiredAssociated
+                || currentRunAtLoad != runAtLogin
+            {
+                let dict: [String: Any] = [
+                    "Label": agentLabel,
+                    "ProgramArguments": desiredArgs,
+                    "AssociatedBundleIdentifiers": desiredAssociated,
+                    "RunAtLoad": runAtLogin,
+                    "KeepAlive": desiredKeepAlive,
+                    "ProcessType": "Interactive",
+                    "LimitLoadToSessionType": "Aqua"
+                ]
+                if let data = try? PropertyListSerialization.data(fromPropertyList: dict, format: .xml, options: 0) {
+                    try? data.write(to: plistURL, options: .atomic)
+                }
+                _ = runLaunchctl(["bootout", serviceTarget])
+                _ = runLaunchctl(["bootstrap", domainTarget, plistURL.path])
+            } else if runLaunchctl(["print", serviceTarget]) != 0 {
+                _ = runLaunchctl(["bootstrap", domainTarget, plistURL.path])
+            }
+
+            if runNow && !Block98Bridge.isBackgroundDriverRunning() {
+                _ = runLaunchctl(["kickstart", "-p", serviceTarget])
+            }
+        } else {
+            _ = Block98Bridge.notifyDriverQuit()
+            _ = runLaunchctl(["bootout", serviceTarget])
+            try? FileManager.default.removeItem(at: plistURL)
+        }
+    }
+
+    static func stopDriverNow() {
+        let uid = String(getuid())
+        let domainTarget = "gui/\(uid)"
+        let serviceTarget = "\(domainTarget)/\(agentLabel)"
+        let legacyTarget = "\(domainTarget)/\(legacyAgentLabel)"
+        _ = Block98Bridge.notifyDriverQuit()
+        _ = runLaunchctl(["bootout", serviceTarget])
+        _ = runLaunchctl(["bootout", legacyTarget])
+        if FileManager.default.fileExists(atPath: legacyPlistURL.path) {
+            try? FileManager.default.removeItem(at: legacyPlistURL)
+        }
+    }
+
+    @discardableResult
+    private static func runLaunchctl(_ args: [String]) -> Int32 {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        proc.arguments = args
+        proc.standardOutput = Pipe()
+        proc.standardError = Pipe()
+        do {
+            try proc.run()
+            proc.waitUntilExit()
+            return proc.terminationStatus
+        } catch {
+            return -1
+        }
+    }
+}
+
 @MainActor
 @Observable
 final class Block98Store {
@@ -29,6 +152,7 @@ final class Block98Store {
     var statusMessage: String?
     var errorMessage: String?
     var permissions = PermissionStateDTO(input_monitoring_granted: false, accessibility_granted: false)
+    var backgroundDriverPID: Int32? = nil
 
     var language: AppLanguage = UserDefaults.standard.string(forKey: "block98.language")
         .flatMap(AppLanguage.init(rawValue:)) ?? AppLanguage.systemDefault {
@@ -37,7 +161,34 @@ final class Block98Store {
         }
     }
 
-    var launchAtLoginEnabled: Bool = SMAppService.mainApp.status == .enabled
+    var launchAtLoginEnabled: Bool = {
+        let defaults = UserDefaults.standard
+        if defaults.object(forKey: "block98.launchAtLogin") != nil {
+            return defaults.bool(forKey: "block98.launchAtLogin")
+        }
+        return true
+    }()
+
+    var keepDriverInBackground: Bool {
+        get { draftConfig?.keep_driver_in_background ?? UserDefaults.standard.object(forKey: "block98.keepInBackground") as? Bool ?? true }
+        set {
+            UserDefaults.standard.set(newValue, forKey: "block98.keepInBackground")
+            let loginEnabled = launchAtLoginEnabled
+            if var cfg = draftConfig {
+                cfg.keep_driver_in_background = newValue
+                draftConfig = cfg
+                Task { await applyDraftChanges() }
+            }
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                Block98LaunchAgentManager.sync(runAtLogin: loginEnabled, runNow: newValue)
+                let pid = Block98Bridge.backgroundDriverPID()
+                Task { @MainActor [weak self] in
+                    self?.backgroundDriverPID = pid
+                    await self?.bridge.setManageDriver(pid == nil)
+                }
+            }
+        }
+    }
 
     func tr(_ en: String, _ vi: String, _ zh: String) -> String {
         L10n.t(language, en: en, vi: vi, zh: zh)
@@ -51,6 +202,9 @@ final class Block98Store {
     @ObservationIgnored private var tabLoadTask: Task<Void, Never>?
     @ObservationIgnored private var statusClearTask: Task<Void, Never>?
     @ObservationIgnored private var workspaceObserver: NSObjectProtocol?
+    @ObservationIgnored private var wakeObserver: NSObjectProtocol?
+    @ObservationIgnored private var screenWakeObserver: NSObjectProtocol?
+    @ObservationIgnored private var sessionActiveObserver: NSObjectProtocol?
     @ObservationIgnored private var lastEventSeq: UInt64 = 0
     @ObservationIgnored private var started = false
 
@@ -110,8 +264,24 @@ final class Block98Store {
         bleMonitor?.start()
 
         installFrontmostAppObserver()
+        installWakeObservers()
+        backgroundDriverPID = Block98Bridge.backgroundDriverPID()
         await refreshDevices(autoConnect: true)
         startHotReloadLoop()
+
+        let bootLaunchAgent = launchAtLoginEnabled
+        let bootBackgroundNow = keepDriverInBackground
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            Block98LaunchAgentManager.sync(runAtLogin: bootLaunchAgent, runNow: bootBackgroundNow)
+            let pid = Block98Bridge.backgroundDriverPID()
+            Task { @MainActor [weak self] in
+                self?.backgroundDriverPID = pid
+                await self?.bridge.setManageDriver(pid == nil)
+                if pid != nil {
+                    _ = Block98Bridge.notifyDriverReload()
+                }
+            }
+        }
     }
 
     /// Deduplicates simultaneous USB + BLE detections of the single physical Block98 keyboard
@@ -178,7 +348,9 @@ final class Block98Store {
         errorMessage = nil
         defer { isBusy = false }
         do {
-            try await bridge.open(deviceID: device.id)
+            let driverPid = Block98Bridge.backgroundDriverPID()
+            backgroundDriverPID = driverPid
+            try await bridge.open(deviceID: device.id, manageDriver: driverPid == nil)
             activeDevice = device
             let loadedCfg = try await bridge.loadConfig()
             config = loadedCfg
@@ -204,6 +376,9 @@ final class Block98Store {
             let saved = try await bridge.applyConfig(draft)
             config = saved
             draftConfig = saved
+            if Block98Bridge.isBackgroundDriverRunning() {
+                _ = Block98Bridge.notifyDriverReload()
+            }
             telemetry = try await bridge.pollTelemetry()
             flashStatus(tr(
                 "Applied settings to Lofree Block 98",
@@ -301,16 +476,35 @@ final class Block98Store {
     }
 
     func toggleLaunchAtLogin(_ enabled: Bool) {
-        do {
-            if enabled {
-                try SMAppService.mainApp.register()
-            } else {
-                try SMAppService.mainApp.unregister()
+        UserDefaults.standard.set(enabled, forKey: "block98.launchAtLogin")
+        launchAtLoginEnabled = enabled
+        let keepNow = keepDriverInBackground
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            Block98LaunchAgentManager.sync(runAtLogin: enabled, runNow: keepNow)
+            let pid = Block98Bridge.backgroundDriverPID()
+            Task { @MainActor [weak self] in
+                self?.backgroundDriverPID = pid
+                await self?.bridge.setManageDriver(pid == nil)
             }
-            launchAtLoginEnabled = SMAppService.mainApp.status == .enabled
-        } catch {
-            errorMessage = error.localizedDescription
-            launchAtLoginEnabled = SMAppService.mainApp.status == .enabled
+        }
+    }
+
+    func stopBackgroundDriverFromUI() {
+        UserDefaults.standard.set(false, forKey: "block98.keepInBackground")
+        if var cfg = draftConfig {
+            cfg.keep_driver_in_background = false
+            draftConfig = cfg
+            Task { await applyDraftChanges() }
+        }
+        let login = launchAtLoginEnabled
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            Block98LaunchAgentManager.sync(runAtLogin: login, runNow: false)
+            Block98LaunchAgentManager.stopDriverNow()
+            let pid = Block98Bridge.backgroundDriverPID()
+            Task { @MainActor [weak self] in
+                self?.backgroundDriverPID = pid
+                await self?.bridge.setManageDriver(pid == nil)
+            }
         }
     }
 
@@ -423,9 +617,52 @@ final class Block98Store {
         }
     }
 
+    private func installWakeObservers() {
+        let nc = NSWorkspace.shared.notificationCenter
+        wakeObserver = nc.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                await self?.handleSystemWake()
+            }
+        }
+        screenWakeObserver = nc.addObserver(
+            forName: NSWorkspace.screensDidWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                await self?.handleSystemWake()
+            }
+        }
+        sessionActiveObserver = nc.addObserver(
+            forName: NSWorkspace.sessionDidBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                await self?.handleSystemWake()
+            }
+        }
+    }
+
+    func handleSystemWake() async {
+        try? await Task.sleep(for: .milliseconds(350))
+        permissions = Block98Bridge.checkPermissions()
+        await refreshDevices(autoConnect: true)
+        if activeDevice != nil {
+            await bridge.restartHidMonitor()
+            await bridge.syncHealth(forceReapply: true)
+            telemetry = try? await bridge.pollTelemetry()
+        }
+        bleMonitor?.refresh()
+    }
+
     /// Continuous 1.5s hot-reload monitor learned from ZaopinMac: automatically switches between
     /// Bluetooth LE, Wired USB, and 2.4 GHz without requiring manual reloads, and re-applies
-    /// saved profiles when the keyboard reconnects.
+    /// saved profiles when the keyboard reconnects or wakes from sleep.
     private func startHotReloadLoop() {
         hotReloadTask?.cancel()
         hotReloadTask = Task { [weak self] in
@@ -476,6 +713,12 @@ final class Block98Store {
                 }
 
                 if self.activeDevice != nil, !self.isBusy {
+                    let driverPid = Block98Bridge.backgroundDriverPID()
+                    if self.backgroundDriverPID != driverPid {
+                        self.backgroundDriverPID = driverPid
+                        await self.bridge.setManageDriver(driverPid == nil)
+                    }
+                    _ = await self.bridge.syncHealth(forceReapply: false)
                     if let t = try? await self.bridge.pollTelemetry(), t != self.telemetry {
                         self.telemetry = t
                     }

@@ -34,6 +34,21 @@ struct BridgeTests {
         #expect(sysDecoded == sysSample)
     }
 
+    @Test("Legacy config JSON without keep_driver_in_background decodes defaulting to true")
+    func legacyConfigDecodesKeepDriverDefault() throws {
+        let legacyJson = """
+        {
+          "active_profile_id": "default",
+          "auto_switch_by_app": true,
+          "smart_actions_enabled": false,
+          "profiles": [],
+          "macros": []
+        }
+        """
+        let decoded = try JSONDecoder().decode(Block98ConfigDTO.self, from: Data(legacyJson.utf8))
+        #expect(decoded.keep_driver_in_background == true)
+    }
+
     @Test("Real HID device enumeration succeeds without crashing")
     func realDeviceEnumeration() async throws {
         let devices = try await Block98Bridge.listDevices()

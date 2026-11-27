@@ -63,6 +63,8 @@ mod cg {
     pub const kCGEventFlagMaskControl: u64 = 0x0004_0000;
     pub const kCGEventFlagMaskAlternate: u64 = 0x0008_0000;
     pub const kCGEventFlagMaskCommand: u64 = 0x0010_0000;
+    pub const kCGEventFlagMaskNumericPad: u64 = 0x0020_0000;
+    pub const kCGEventFlagMaskSecondaryFn: u64 = 0x0080_0000;
 
     pub type CGEventTapCallBack = extern "C" fn(
         proxy: CGEventTapProxy,
@@ -118,6 +120,7 @@ mod cg {
             user_info: *mut c_void,
         ) -> CFMachPortRef;
         pub fn CGEventTapEnable(tap: CFMachPortRef, enable: bool);
+        pub fn CGEventTapIsEnabled(tap: CFMachPortRef) -> bool;
         pub fn CGEventGetIntegerValueField(event: CGEventRef, field: u32) -> i64;
         pub fn CGEventSetIntegerValueField(event: CGEventRef, field: u32, value: i64);
         pub fn CGEventCreateKeyboardEvent(
@@ -173,10 +176,11 @@ impl SmartActionsEngine {
         &mut self,
         enabled: bool,
         profile: &AppProfile,
+        global_profile: Option<&AppProfile>,
         macros: &[MacroDefinition],
         hid_state: &Arc<LiveHidMonitorState>,
     ) {
-        let compiled = block98_protocol::compile_profile(profile);
+        let compiled = block98_protocol::compile_profile_with_global(profile, global_profile);
         let macros_by_id: BTreeMap<String, MacroDefinition> =
             macros.iter().cloned().map(|m| (m.id.clone(), m)).collect();
         let has_system_actions = compiled
@@ -205,6 +209,45 @@ impl SmartActionsEngine {
         }
     }
 
+    pub fn ensure_tap_healthy(
+        &mut self,
+        force_restart: bool,
+        enabled: bool,
+        profile: &AppProfile,
+        global_profile: Option<&AppProfile>,
+        macros: &[MacroDefinition],
+        hid_state: &Arc<LiveHidMonitorState>,
+    ) {
+        let compiled = block98_protocol::compile_profile_with_global(profile, global_profile);
+        let macros_by_id: BTreeMap<String, MacroDefinition> =
+            macros.iter().cloned().map(|m| (m.id.clone(), m)).collect();
+        let has_system_actions = compiled
+            .engine_actions_by_keycode
+            .values()
+            .any(|act| matches!(act, KeyAction::SystemAction { .. }));
+        let has_custom_actions = compiled
+            .engine_actions_by_keycode
+            .values()
+            .any(|act| !matches!(act, KeyAction::SystemAction { .. }));
+        let need_tap = has_system_actions || (enabled && has_custom_actions);
+
+        {
+            let mut guard = self.rules.lock().unwrap();
+            guard.enabled = enabled;
+            guard.actions_by_keycode = compiled.engine_actions_by_keycode;
+            guard.macros_by_id = macros_by_id;
+        }
+
+        if need_tap && check_permissions().accessibility_granted {
+            if force_restart || self.thread.is_none() || !self.running.load(Ordering::Relaxed) {
+                self.stop_tap();
+                self.start_tap(Arc::clone(hid_state));
+            }
+        } else {
+            self.stop_tap();
+        }
+    }
+
     pub fn execute_action_now(&self, action: &KeyAction, macros: &[MacroDefinition]) {
         let map: BTreeMap<String, MacroDefinition> =
             macros.iter().cloned().map(|m| (m.id.clone(), m)).collect();
@@ -219,9 +262,14 @@ impl SmartActionsEngine {
             let running = Arc::clone(&self.running);
             let stop = Arc::clone(&self.stop_flag);
             let rl_slot = Arc::clone(&self.run_loop);
-            self.thread = Some(thread::spawn(move || {
-                run_event_tap(rules, hid_state, running, stop, rl_slot);
-            }));
+            let builder = thread::Builder::new()
+                .name("b98-tap".into())
+                .stack_size(128 * 1024);
+            self.thread = builder
+                .spawn(move || {
+                    run_event_tap(rules, hid_state, running, stop, rl_slot);
+                })
+                .ok();
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -271,14 +319,18 @@ fn modifiers_to_cg_flags(modifiers: &[String]) -> u64 {
 #[cfg(target_os = "macos")]
 fn post_key_combo(keycode: u16, flags: u64) {
     unsafe {
+        let mut effective_flags = flags;
+        if matches!(keycode, 123..=126) {
+            effective_flags |= cg::kCGEventFlagMaskNumericPad | cg::kCGEventFlagMaskSecondaryFn;
+        }
         if let Some(down) = NonNullEvent::new(cg::CGEventCreateKeyboardEvent(ptr::null(), keycode, true)) {
-            cg::CGEventSetFlags(down.0, flags);
+            cg::CGEventSetFlags(down.0, effective_flags);
             cg::CGEventSetIntegerValueField(down.0, cg::kCGEventSourceUserData, BLOCK98_INJECTED_MAGIC);
             cg::CGEventPost(cg::kCGHIDEventTap, down.0);
         }
         thread::sleep(Duration::from_millis(8));
         if let Some(up) = NonNullEvent::new(cg::CGEventCreateKeyboardEvent(ptr::null(), keycode, false)) {
-            cg::CGEventSetFlags(up.0, flags);
+            cg::CGEventSetFlags(up.0, effective_flags);
             cg::CGEventSetIntegerValueField(up.0, cg::kCGEventSourceUserData, BLOCK98_INJECTED_MAGIC);
             cg::CGEventPost(cg::kCGHIDEventTap, up.0);
         }
@@ -375,9 +427,13 @@ fn execute_system_action(kind: SystemActionKind) {
     match kind {
         SystemActionKind::AppExpose => {
             if !send_dock_notification("com.apple.expose.front.awake") {
-                let _ = Command::new("/System/Applications/Mission Control.app/Contents/MacOS/Mission Control")
+                if Command::new("/System/Applications/Mission Control.app/Contents/MacOS/Mission Control")
                     .arg("2")
-                    .spawn();
+                    .spawn()
+                    .is_err()
+                {
+                    post_key_combo(125, cg::kCGEventFlagMaskControl);
+                }
             }
         }
         SystemActionKind::MissionControl => {
@@ -563,7 +619,7 @@ fn run_event_tap(
             // WindowServer's CGEventTap fired first on an isolated keypress.
             if !ctx.hid_state.was_recent_block98_activity(250) {
                 if ctx.hid_state.running.load(Ordering::Relaxed) {
-                    for _ in 0..12 {
+                    for _ in 0..36 {
                         thread::sleep(Duration::from_micros(500));
                         if ctx.hid_state.was_recent_block98_activity(250) {
                             break;
@@ -611,7 +667,10 @@ fn run_event_tap(
         running.store(true, Ordering::Relaxed);
 
         while !stop_flag.load(Ordering::Relaxed) {
-            cg::CFRunLoopRunInMode(cg::kCFRunLoopDefaultMode, 0.2, 0);
+            cg::CFRunLoopRunInMode(cg::kCFRunLoopDefaultMode, 2.0, 0);
+            if !stop_flag.load(Ordering::Relaxed) && !cg::CGEventTapIsEnabled(port) {
+                cg::CGEventTapEnable(port, true);
+            }
         }
 
         running.store(false, Ordering::Relaxed);

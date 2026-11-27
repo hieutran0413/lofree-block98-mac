@@ -19,6 +19,12 @@ bool block98_request_input_monitoring(void);
 bool block98_request_accessibility(void);
 
 Block98Handle *block98_open_device(const char *device_id, char **out_err);
+Block98Handle *block98_open_device_with_mode(const char *device_id, bool manage_driver, char **out_err);
+void block98_set_session_manages_driver(Block98Handle *handle, bool manage);
+bool block98_is_background_driver_running(void);
+int32_t block98_background_driver_pid(void);
+bool block98_notify_driver_reload(void);
+bool block98_notify_driver_quit(void);
 void block98_close_device(Block98Handle *handle);
 
 char *block98_load_config_json(Block98Handle *handle, char **out_err);
@@ -31,6 +37,7 @@ char *block98_set_fkey_mode_json(Block98Handle *handle, uint8_t mode, char **out
 char *block98_probe_hardware_json(Block98Handle *handle, char **out_err);
 bool block98_set_leds(Block98Handle *handle, uint8_t bitmask, char **out_err);
 void block98_restart_hid_monitor(Block98Handle *handle);
+bool block98_sync_health(Block98Handle *handle, bool force_reapply);
 bool block98_trigger_action_json(Block98Handle *handle, const char *action_json, char **out_err);
 
 void block98_free_string(char *ptr);

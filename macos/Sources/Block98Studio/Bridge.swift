@@ -112,19 +112,46 @@ public final class Block98Bridge: @unchecked Sendable {
         block98_request_accessibility()
     }
 
-    public func open(deviceID: String?) async throws {
+    public static func isBackgroundDriverRunning() -> Bool {
+        block98_is_background_driver_running()
+    }
+
+    public static func backgroundDriverPID() -> Int32? {
+        let pid = block98_background_driver_pid()
+        return pid > 0 ? pid : nil
+    }
+
+    @discardableResult
+    public static func notifyDriverReload() -> Bool {
+        block98_notify_driver_reload()
+    }
+
+    @discardableResult
+    public static func notifyDriverQuit() -> Bool {
+        block98_notify_driver_quit()
+    }
+
+    public func open(deviceID: String?, manageDriver: Bool = true) async throws {
         try await runOnQueue {
             self.box = nil
             var errPtr: UnsafeMutablePointer<CChar>?
             let opened: OpaquePointer? = if let deviceID {
-                deviceID.withCString { block98_open_device($0, &errPtr) }
+                deviceID.withCString { block98_open_device_with_mode($0, manageDriver, &errPtr) }
             } else {
-                block98_open_device(nil, &errPtr)
+                block98_open_device_with_mode(nil, manageDriver, &errPtr)
             }
             guard let opened else {
                 throw Block98BridgeError.ffi(consumeError(errPtr))
             }
             self.box = HandleBox(opened)
+        }
+    }
+
+    public func setManageDriver(_ manage: Bool) async {
+        _ = try? await runOnQueue {
+            if let raw = self.box?.raw {
+                block98_set_session_manages_driver(raw, manage)
+            }
         }
     }
 
@@ -243,6 +270,14 @@ public final class Block98Bridge: @unchecked Sendable {
                 block98_restart_hid_monitor(raw)
             }
         }
+    }
+
+    @discardableResult
+    public func syncHealth(forceReapply: Bool = false) async -> Bool {
+        (try? await runOnQueue {
+            guard let raw = self.box?.raw else { return false }
+            return block98_sync_health(raw, forceReapply)
+        }) ?? false
     }
 
     public func triggerAction(_ action: KeyActionDTO) async throws {

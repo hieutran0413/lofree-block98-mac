@@ -92,11 +92,17 @@ pub struct AppProfile {
     pub key_bindings: BTreeMap<String, KeyAction>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Block98Config {
     pub active_profile_id: String,
     pub auto_switch_by_app: bool,
     pub smart_actions_enabled: bool,
+    #[serde(default = "default_true")]
+    pub keep_driver_in_background: bool,
     pub profiles: Vec<AppProfile>,
     pub macros: Vec<MacroDefinition>,
 }
@@ -120,6 +126,7 @@ impl Default for Block98Config {
             active_profile_id: "default".to_string(),
             auto_switch_by_app: true,
             smart_actions_enabled: true,
+            keep_driver_in_background: true,
             profiles: vec![
                 AppProfile {
                     id: "default".to_string(),
@@ -203,10 +210,32 @@ impl Block98Config {
 }
 
 pub fn compile_profile(profile: &AppProfile) -> CompiledProfileActions {
+    compile_profile_with_global(profile, None)
+}
+
+/// Compiles `profile` while inheriting any custom `key_bindings` from `global` that `profile`
+/// has not explicitly overridden (setting a key to `KeyAction::Default` in `profile` reverts
+/// that specific key back to factory behavior for that app).
+pub fn compile_profile_with_global(
+    profile: &AppProfile,
+    global: Option<&AppProfile>,
+) -> CompiledProfileActions {
     let layout: BTreeMap<String, PhysicalKeySpec> = block98_layout()
         .into_iter()
         .map(|k| (k.id.clone(), k))
         .collect();
+
+    let mut effective_bindings: BTreeMap<String, KeyAction> = BTreeMap::new();
+    if let Some(g) = global {
+        if g.id != profile.id {
+            for (k, v) in &g.key_bindings {
+                effective_bindings.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    for (k, v) in &profile.key_bindings {
+        effective_bindings.insert(k.clone(), v.clone());
+    }
 
     let mut kernel_map: BTreeMap<u64, u64> = BTreeMap::new();
     let mut engine_actions = BTreeMap::new();
@@ -219,7 +248,7 @@ pub fn compile_profile(profile: &AppProfile) -> CompiledProfileActions {
         kernel_map.insert(0x7_0000_00E6, 0x7_0000_00E7);
     }
 
-    for (key_id, action) in &profile.key_bindings {
+    for (key_id, action) in &effective_bindings {
         let Some(spec) = layout.get(key_id) else {
             continue;
         };
@@ -323,5 +352,34 @@ mod tests {
             .any(|p| p.src == 0x7_0000_00E2 && p.dst == 0x7_0000_00E3));
         assert!(compiled.engine_actions_by_keycode.contains_key(&115));
         assert!(compiled.engine_actions_by_keycode.contains_key(&121));
+    }
+
+    #[test]
+    fn app_profile_inherits_global_key_bindings_unless_overridden() {
+        let mut cfg = Block98Config::default();
+        cfg.profiles[0].key_bindings.insert(
+            "pgdn".into(),
+            KeyAction::SystemAction {
+                system_action: SystemActionKind::AppExpose,
+                label: "App Exposé".into(),
+            },
+        );
+        cfg.profiles[0].key_bindings.insert(
+            "pgup".into(),
+            KeyAction::StandardKey {
+                usage_page: 0xFF01,
+                usage_id: 0x0010,
+                label: "Mission Control".into(),
+            },
+        );
+
+        // Switching to "coding" (which has empty key_bindings by default) must keep pgup & pgdn active!
+        let coding = &cfg.profiles[1];
+        let compiled_coding = compile_profile_with_global(coding, Some(&cfg.profiles[0]));
+        assert!(compiled_coding
+            .kernel_mappings
+            .iter()
+            .any(|p| p.src == 0x7_0000_004B && p.dst == 0xFF01_0000_0010));
+        assert!(compiled_coding.engine_actions_by_keycode.contains_key(&121));
     }
 }

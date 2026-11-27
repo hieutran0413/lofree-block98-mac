@@ -25,7 +25,10 @@ fi
 rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 cp "$BIN_PATH" "$APP_DIR/Contents/MacOS/Block98Studio"
+cp "$ROOT/rust/target/release/Block98Driver" "$APP_DIR/Contents/MacOS/Block98Driver"
 cp "$ROOT/rust/target/release/block98-cli" "$APP_DIR/Contents/MacOS/block98-cli"
+strip "$APP_DIR/Contents/MacOS/Block98Driver"
+strip "$APP_DIR/Contents/MacOS/block98-cli"
 if [[ -f "$ROOT/assets/AppIcon.icns" ]]; then
   cp "$ROOT/assets/AppIcon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
 fi

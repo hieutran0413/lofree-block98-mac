@@ -1,90 +1,247 @@
 import AppKit
+import Darwin
 import SwiftUI
 
-final class Block98AppDelegate: NSObject, NSApplicationDelegate {
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        false
+private let block98ShowWindowNotification = Notification.Name("com.lofree.block98studio.showWindow")
+
+@main
+enum Block98StudioEntry {
+    @MainActor
+    static func main() {
+        let app = NSApplication.shared
+        let delegate = Block98AppDelegate()
+        app.delegate = delegate
+        withExtendedLifetime(delegate) {
+            app.run()
+        }
     }
 }
 
-@main
-struct Block98StudioApp: App {
-    @NSApplicationDelegateAdaptor(Block98AppDelegate.self) private var appDelegate
-    @State private var store = Block98Store()
-    @Environment(\.openWindow) private var openWindow
+@MainActor
+final class Block98AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    let store = Block98Store()
+    private var mainWindow: NSWindow?
+    private var lockFd: Int32 = -1
+    private var forceQuitDriver = false
+    private var isSystemPoweringOff = false
+    private var isTerminating = false
+    private var powerOffObserver: NSObjectProtocol?
+    private var showWindowObserver: NSObjectProtocol?
 
-    init() {
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        if !acquireSingleInstanceLock() {
+            DistributedNotificationCenter.default().postNotificationName(
+                block98ShowWindowNotification,
+                object: nil,
+                userInfo: nil,
+                deliverImmediately: true
+            )
+            Darwin.exit(0)
+        }
+
         NSApplication.shared.setActivationPolicy(.regular)
-        NSApplication.shared.activate(ignoringOtherApps: true)
     }
 
-    var body: some Scene {
-        Window("Lofree Block 98 Studio", id: "main") {
-            StudioContentView(store: store)
-                .frame(minWidth: 1040, minHeight: 700)
-                .task {
-                    await store.start()
-                }
-        }
-        .defaultSize(width: 1180, height: 780)
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        installStandardMenus()
 
-        MenuBarExtra {
-            if let dev = store.activeDevice {
-                Text("\(dev.displayTitle) • \(dev.transport.shortBadge)")
-                if let pct = store.resolvedBatteryPercent {
-                    Text(store.tr("Battery: \(pct)%", "Pin Bluetooth: \(pct)%", "蓝牙电量: \(pct)%"))
-                }
-                if let profile = store.activeProfile {
-                    Text(store.tr("Profile: \(profile.name)", "Hồ sơ: \(profile.name)", "配置: \(profile.name)"))
-                    Divider()
-                    Button(
-                        (profile.fkey_mode == .standardFKeys ? "✓ " : "")
-                            + store.tr("Standard F1–F12", "Chế độ F1–F12 chuẩn", "标准 F1–F12")
-                    ) {
-                        Task { await store.setFKeyModeImmediately(.standardFKeys) }
-                    }
-                    Button(
-                        (profile.fkey_mode == .mediaFirst ? "✓ " : "")
-                            + store.tr("Media Keys First", "Chế độ ưu tiên Media", "媒体键优先")
-                    ) {
-                        Task { await store.setFKeyModeImmediately(.mediaFirst) }
-                    }
-                    Divider()
-                    ForEach(store.draftConfig?.profiles ?? []) { p in
-                        Button("\(p.id == profile.id ? "✓ " : "")\(p.name)") {
-                            Task { await store.switchProfile(to: p.id) }
-                        }
-                    }
-                }
-            } else {
-                Text(store.tr("Block 98 not connected", "Chưa kết nối Lofree Block 98", "未连接 Lofree Block 98"))
-            }
-            Divider()
-            Button(store.tr("Open Block 98 Studio", "Mở Block 98 Studio", "打开 Block 98 Studio")) {
-                NSApplication.shared.setActivationPolicy(.regular)
-                openWindow(id: "main")
-                NSApplication.shared.activate(ignoringOtherApps: true)
-            }
-            Menu(store.tr("Language", "Ngôn ngữ", "语言")) {
-                ForEach(AppLanguage.allCases) { lang in
-                    Button("\(store.language == lang ? "✓ " : "")\(lang.nativeName)") {
-                        store.language = lang
-                    }
-                }
-            }
-            Divider()
-            Button(store.tr("Quit", "Thoát hẳn Driver", "完全退出")) {
-                NSApplication.shared.terminate(nil)
-            }
-        } label: {
-            if let pct = store.resolvedBatteryPercent {
-                Label("\(pct)%", systemImage: "keyboard.fill")
-            } else if store.activeDevice != nil {
-                Image(systemName: "keyboard.fill")
-            } else {
-                Image(systemName: "keyboard")
+        powerOffObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.willPowerOffNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.isSystemPoweringOff = true
             }
         }
+
+        showWindowObserver = DistributedNotificationCenter.default().addObserver(
+            forName: block98ShowWindowNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.showMainWindow()
+            }
+        }
+
+        Task { @MainActor [weak self] in
+            await self?.store.start()
+        }
+
+        showMainWindow()
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showMainWindow()
+        return true
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        true
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if isSystemPoweringOff || isSystemQuitAppleEvent() {
+            return .terminateNow
+        }
+        if isTerminating {
+            return .terminateLater
+        }
+        isTerminating = true
+
+        let quitAll = forceQuitDriver
+        let needsCommit = !quitAll && store.hasPendingChanges
+        let keepBg = !quitAll && store.keepDriverInBackground
+        let runAtLogin = store.launchAtLoginEnabled
+
+        Task { @MainActor [weak self] in
+            guard let self else {
+                NSApplication.shared.reply(toApplicationShouldTerminate: true)
+                return
+            }
+            if needsCommit {
+                await self.store.applyDraftChanges()
+            }
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    if quitAll || !keepBg {
+                        if quitAll {
+                            Block98LaunchAgentManager.sync(runAtLogin: runAtLogin, runNow: false)
+                        }
+                        Block98LaunchAgentManager.stopDriverNow()
+                    } else {
+                        Block98LaunchAgentManager.sync(runAtLogin: runAtLogin, runNow: true)
+                        _ = Block98Bridge.notifyDriverReload()
+                    }
+                    cont.resume()
+                }
+            }
+            NSApplication.shared.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
+
+    func showMainWindow() {
+        NSApplication.shared.setActivationPolicy(.regular)
+        installStandardMenus()
+        if mainWindow == nil {
+            let rootView = StudioContentView(store: store)
+                .frame(minWidth: 1040, minHeight: 700)
+            let hosting = NSHostingController(rootView: rootView)
+            let win = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 1180, height: 780),
+                styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                backing: .buffered,
+                defer: false
+            )
+            win.title = "Lofree Block 98 Studio"
+            win.contentViewController = hosting
+            win.isReleasedWhenClosed = false
+            win.delegate = self
+            win.center()
+            mainWindow = win
+        }
+        mainWindow?.makeKeyAndOrderFront(nil)
+        NSApplication.shared.activate(ignoringOtherApps: true)
+        DispatchQueue.main.async { [weak self] in
+            self?.installStandardMenus()
+            self?.mainWindow?.makeKeyAndOrderFront(nil)
+            NSApplication.shared.activate(ignoringOtherApps: true)
+        }
+    }
+
+    @objc func handleCloseStudioOnly() {
+        NSApplication.shared.terminate(nil)
+    }
+
+    @objc func forceTerminateDriver() {
+        forceQuitDriver = true
+        NSApplication.shared.terminate(nil)
+    }
+
+    private func acquireSingleInstanceLock() -> Bool {
+        if lockFd >= 0 { return true }
+        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+            .appendingPathComponent("LofreeBlock98Studio", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let lockURL = dir.appendingPathComponent("instance.lock")
+        let fd = open(lockURL.path, O_CREAT | O_RDWR, 0o644)
+        guard fd >= 0 else { return true }
+        if flock(fd, LOCK_EX | LOCK_NB) == 0 {
+            lockFd = fd
+            return true
+        }
+        close(fd)
+        return false
+    }
+
+    private func isSystemQuitAppleEvent() -> Bool {
+        guard let ae = NSAppleEventManager.shared().currentAppleEvent,
+              let desc = ae.attributeDescriptor(forKeyword: AEKeyword(kAEQuitReason)) else {
+            return false
+        }
+        let reason = desc.typeCodeValue
+        let systemReasons: [OSType] = [
+            OSType(kAELogOut),
+            OSType(kAEReallyLogOut),
+            OSType(kAEShowRestartDialog),
+            OSType(kAEShowShutdownDialog)
+        ]
+        return systemReasons.contains(reason)
+    }
+
+    private func installStandardMenus() {
+        let mainMenu = NSMenu()
+
+        // 1. App Menu
+        let appMenuItem = NSMenuItem()
+        let appMenu = NSMenu()
+        appMenu.addItem(withTitle: "Mở Lofree Block 98 Studio", action: #selector(handleOpenStudio), keyEquivalent: ",")
+            .target = self
+        appMenu.addItem(.separator())
+        let hideItem = NSMenuItem(
+            title: "Đóng Studio (Giữ Block98Driver chạy nền)",
+            action: #selector(handleCloseStudioOnly),
+            keyEquivalent: "q"
+        )
+        hideItem.target = self
+        appMenu.addItem(hideItem)
+
+        let fullQuitItem = NSMenuItem(
+            title: "Thoát hẳn cả Driver nền",
+            action: #selector(forceTerminateDriver),
+            keyEquivalent: "q"
+        )
+        fullQuitItem.keyEquivalentModifierMask = [.command, .option]
+        fullQuitItem.target = self
+        appMenu.addItem(fullQuitItem)
+        appMenuItem.submenu = appMenu
+        mainMenu.addItem(appMenuItem)
+
+        // 2. Edit Menu (enables Cmd+C/V/X/A/Z inside TextFields)
+        let editMenuItem = NSMenuItem()
+        let editMenu = NSMenu(title: "Edit")
+        editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenuItem.submenu = editMenu
+        mainMenu.addItem(editMenuItem)
+
+        // 3. Window Menu (Cmd+W closes window to Menu Bar)
+        let windowMenuItem = NSMenuItem()
+        let windowMenu = NSMenu(title: "Window")
+        windowMenu.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        windowMenu.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        windowMenuItem.submenu = windowMenu
+        mainMenu.addItem(windowMenuItem)
+
+        NSApplication.shared.mainMenu = mainMenu
+    }
+
+    @objc private func handleOpenStudio() {
+        showMainWindow()
     }
 }
 

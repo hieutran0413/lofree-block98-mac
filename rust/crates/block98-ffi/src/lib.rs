@@ -3,7 +3,8 @@ use std::ptr;
 use std::sync::Mutex;
 
 use block98_hid::{
-    check_permissions, enumerate_devices, request_accessibility_permission_prompt,
+    check_permissions, enumerate_devices, is_background_driver_running, notify_driver_quit,
+    notify_driver_reload, read_background_driver_pid, request_accessibility_permission_prompt,
     request_input_monitoring_permission, Block98Session,
 };
 use block98_protocol::{
@@ -76,6 +77,15 @@ pub unsafe extern "C" fn block98_open_device(
     device_id: *const c_char,
     out_err: *mut *mut c_char,
 ) -> *mut Block98Handle {
+    block98_open_device_with_mode(device_id, true, out_err)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn block98_open_device_with_mode(
+    device_id: *const c_char,
+    manage_driver: bool,
+    out_err: *mut *mut c_char,
+) -> *mut Block98Handle {
     clear_err(out_err);
     let target = if device_id.is_null() {
         None
@@ -90,7 +100,7 @@ pub unsafe extern "C" fn block98_open_device(
         }
     };
 
-    match Block98Session::connect(target) {
+    match Block98Session::connect_with_options(target, manage_driver, true) {
         Ok(session) => Box::into_raw(Box::new(Block98Handle {
             session: Mutex::new(session),
         })),
@@ -99,6 +109,37 @@ pub unsafe extern "C" fn block98_open_device(
             ptr::null_mut()
         }
     }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn block98_set_session_manages_driver(
+    handle: *mut Block98Handle,
+    manage: bool,
+) {
+    if let Some(h) = handle.as_ref() {
+        let mut guard = h.session.lock().unwrap();
+        guard.set_manage_driver(manage);
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn block98_is_background_driver_running() -> bool {
+    is_background_driver_running()
+}
+
+#[no_mangle]
+pub extern "C" fn block98_background_driver_pid() -> i32 {
+    read_background_driver_pid().unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn block98_notify_driver_reload() -> bool {
+    notify_driver_reload()
+}
+
+#[no_mangle]
+pub extern "C" fn block98_notify_driver_quit() -> bool {
+    notify_driver_quit()
 }
 
 #[no_mangle]
@@ -307,6 +348,15 @@ pub unsafe extern "C" fn block98_restart_hid_monitor(handle: *mut Block98Handle)
         let mut guard = h.session.lock().unwrap();
         guard.restart_hid_monitor();
     }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn block98_sync_health(handle: *mut Block98Handle, force_reapply: bool) -> bool {
+    let Some(h) = handle.as_ref() else {
+        return false;
+    };
+    let mut guard = h.session.lock().unwrap();
+    guard.sync_health(force_reapply)
 }
 
 #[no_mangle]

@@ -66,7 +66,7 @@ struct ProfilesView: View {
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                 } else {
-                                    Text("Ứng dụng kích hoạt: \(profile.app_bundle_ids.joined(separator: ", "))")
+                                    Text("Ứng dụng kích hoạt: \(profile.app_bundle_ids.joined(separator: ", ")) · Tự kế thừa các phím đã gán từ Mặc định (Global)")
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                 }

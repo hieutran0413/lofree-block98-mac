@@ -324,8 +324,44 @@ public struct Block98ConfigDTO: Codable, Sendable, Equatable {
     public var active_profile_id: String
     public var auto_switch_by_app: Bool
     public var smart_actions_enabled: Bool
+    public var keep_driver_in_background: Bool
     public var profiles: [AppProfileDTO]
     public var macros: [MacroDefinitionDTO]
+
+    enum CodingKeys: String, CodingKey {
+        case active_profile_id
+        case auto_switch_by_app
+        case smart_actions_enabled
+        case keep_driver_in_background
+        case profiles
+        case macros
+    }
+
+    public init(
+        active_profile_id: String,
+        auto_switch_by_app: Bool,
+        smart_actions_enabled: Bool,
+        keep_driver_in_background: Bool = true,
+        profiles: [AppProfileDTO],
+        macros: [MacroDefinitionDTO]
+    ) {
+        self.active_profile_id = active_profile_id
+        self.auto_switch_by_app = auto_switch_by_app
+        self.smart_actions_enabled = smart_actions_enabled
+        self.keep_driver_in_background = keep_driver_in_background
+        self.profiles = profiles
+        self.macros = macros
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.active_profile_id = try c.decode(String.self, forKey: .active_profile_id)
+        self.auto_switch_by_app = try c.decode(Bool.self, forKey: .auto_switch_by_app)
+        self.smart_actions_enabled = try c.decode(Bool.self, forKey: .smart_actions_enabled)
+        self.keep_driver_in_background = try c.decodeIfPresent(Bool.self, forKey: .keep_driver_in_background) ?? true
+        self.profiles = try c.decode([AppProfileDTO].self, forKey: .profiles)
+        self.macros = try c.decode([MacroDefinitionDTO].self, forKey: .macros)
+    }
 }
 
 public struct PermissionStateDTO: Codable, Sendable, Equatable {

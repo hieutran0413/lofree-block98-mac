@@ -60,32 +60,115 @@ struct DiagnosticsView: View {
                     }
                 }
 
-                // Persistence & Login Item (answers: "does quitting the app lose settings?")
+                // Persistence & Login Item (lightweight Block98Driver daemon)
                 LogiCard(
-                    title: store.tr("Persistence & Background Mode", "Chạy nền & Tự động khôi phục", "后台运行与自动恢复"),
+                    title: store.tr("Lightweight Background Driver", "Driver chạy nền siêu nhẹ", "轻量后台驱动"),
                     subtitle: store.tr(
-                        "Block 98 stock firmware locks onboard flash; keeping Block98Studio in the Menu Bar re-applies your remaps and runs Smart Actions automatically.",
-                        "Firmware gốc Block 98 khóa ghi flash trên phím. Đóng cửa sổ vẫn giữ icon Menu Bar để tự áp lại remap khi kết nối lại và duy trì Smart Actions.",
-                        "Block 98 原厂固件锁定了板载写入。保持菜单栏后台运行可在重连时自动应用按键映射并维持智能操作。"
+                        "Block 98 stock firmware locks onboard flash; quitting the Studio GUI frees ~75 MB RAM while headless Block98Driver (~3 MB) preserves App Exposé, remaps, and sleep recovery.",
+                        "Firmware gốc Block 98 khóa ghi flash trên phím. Khi bấm ⌘Q hoặc đóng cửa sổ, giao diện Studio sẽ thoát hoàn toàn (~0 MB), chỉ giữ Block98Driver chạy nền siêu nhẹ để duy trì App Exposé, remap và tự khôi phục sau khi ngủ dậy.",
+                        "Block 98 原厂固件锁定了板载写入。按下 ⌘Q 或关闭界面会完全释放 Studio 内存，仅保留轻量级 Block98Driver 后台维持 App Exposé、改键与休眠唤醒恢复。"
                     )
                 ) {
-                    Toggle(isOn: Binding(
-                        get: { store.launchAtLoginEnabled },
-                        set: { val in store.toggleLaunchAtLogin(val) }
-                    )) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(store.tr("Launch at macOS login", "Tự khởi chạy cùng macOS", "开机自动启动"))
-                                .font(.subheadline.weight(.semibold))
-                            Text(store.tr(
-                                "Automatically restores your F1–F12 mode, remaps, and profiles after reboot.",
-                                "Tự động khôi phục chế độ F1–F12, remap và hồ sơ ứng dụng sau khi khởi động lại máy.",
-                                "重启后自动恢复 F1–F12 模式、按键映射及应用配置。"
-                            ))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 12) {
+                        Toggle(isOn: Binding(
+                            get: { store.keepDriverInBackground },
+                            set: { val in store.keepDriverInBackground = val }
+                        )) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(store.tr("Keep lightweight driver running after ⌘Q / close", "Giữ Block98Driver chạy nền khi đóng Studio / bấm ⌘Q", "关闭窗口或 ⌘Q 时保持轻量后台驱动"))
+                                    .font(.subheadline.weight(.semibold))
+                                Text(store.tr(
+                                    "Pressing ⌘Q exits the Studio UI completely to free GUI memory while keeping App Exposé and key remaps active. Use ⌥⌘Q to stop both UI and background driver.",
+                                    "Bấm ⌘Q hoặc đóng cửa sổ sẽ thoát hẳn giao diện Studio để giải phóng RAM, còn App Exposé và các phím remap vẫn chạy bình thường. Dùng ⌥⌘Q nếu muốn tắt cả driver nền.",
+                                    "按下 ⌘Q 会彻底退出界面释放内存，同时保持 App Exposé 和改键有效；使用 ⌥⌘Q 可同时停止后台驱动。"
+                                ))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            }
+                        }
+                        .toggleStyle(.switch)
+
+                        Divider()
+
+                        Toggle(isOn: Binding(
+                            get: { store.launchAtLoginEnabled },
+                            set: { val in store.toggleLaunchAtLogin(val) }
+                        )) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(store.tr("Start background driver at macOS login", "Tự chạy Block98Driver cùng macOS", "开机自启轻量后台驱动"))
+                                    .font(.subheadline.weight(.semibold))
+                                Text(store.tr(
+                                    "Starts headless Block98Driver silently at login via LaunchAgent without opening any window.",
+                                    "Tự chạy nền âm thầm qua LaunchAgent khi đăng nhập macOS (không bật cửa sổ Studio) và tự khôi phục nếu tiến trình bị ngắt.",
+                                    "登录时通过 LaunchAgent 静默启动后台驱动，不弹出窗口，并在异常退出时自动拉起。"
+                                ))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            }
+                        }
+                        .toggleStyle(.switch)
+
+                        Divider()
+
+                        HStack(spacing: 12) {
+                            if let pid = store.backgroundDriverPID {
+                                Label(
+                                    store.tr(
+                                        "Block98Driver active (PID \(pid))",
+                                        "Block98Driver đang chạy nền (PID \(pid))",
+                                        "Block98Driver 后台运行中 (PID \(pid))"
+                                    ),
+                                    systemImage: "memorychip.fill"
+                                )
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(LogiTheme.emerald)
+
+                                Spacer()
+
+                                Button(store.tr("Stop Driver", "Tắt Driver nền", "停止后台驱动")) {
+                                    store.stopBackgroundDriverFromUI()
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            } else {
+                                Label(
+                                    store.tr(
+                                        "Background driver stopped (active only while Studio is open)",
+                                        "Driver nền đang tắt (chỉ chạy khi mở Studio)",
+                                        "后台驱动已停止（仅在打开 Studio 时运行）"
+                                    ),
+                                    systemImage: "memorychip"
+                                )
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.secondary)
+                            }
+                        }
+
+                        if let telem = store.telemetry {
+                            Divider()
+                            HStack(spacing: 14) {
+                                Label(
+                                    telem.engine_tap_running
+                                        ? store.tr("Event Tap: Active", "Bộ gán App Exposé / Smart Actions: Đang bật", "事件拦截引擎：运行中")
+                                        : store.tr("Event Tap: Standby", "Bộ gán App Exposé / Smart Actions: Chờ", "事件拦截引擎：待机"),
+                                    systemImage: telem.engine_tap_running ? "bolt.fill" : "bolt.slash"
+                                )
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(telem.engine_tap_running ? LogiTheme.emerald : .secondary)
+
+                                Spacer()
+
+                                Label(
+                                    telem.hid_monitor_running
+                                        ? store.tr("HID Monitor: Active", "Theo dõi phần cứng HID: Đang bật", "HID 硬件监听：运行中")
+                                        : store.tr("HID Monitor: Offline", "Theo dõi phần cứng HID: Chưa chạy", "HID 硬件监听：未运行"),
+                                    systemImage: telem.hid_monitor_running ? "keyboard.fill" : "keyboard"
+                                )
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(telem.hid_monitor_running ? LogiTheme.emerald : LogiTheme.amber)
+                            }
                         }
                     }
-                    .toggleStyle(.switch)
                 }
 
                 // Permissions

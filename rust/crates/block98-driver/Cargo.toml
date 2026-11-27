@@ -1,0 +1,13 @@
+[package]
+name = "block98-driver"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "Block98Driver"
+path = "src/main.rs"
+
+[dependencies]
+block98-hid = { path = "../block98-hid" }
+block98-protocol = { path = "../block98-protocol" }

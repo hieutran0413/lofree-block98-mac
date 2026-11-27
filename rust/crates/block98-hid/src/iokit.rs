@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::{c_char, c_void, CStr};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -41,7 +41,7 @@ pub enum HidError {
 }
 
 #[cfg(target_os = "macos")]
-#[allow(non_upper_case_globals)]
+#[allow(non_upper_case_globals, non_camel_case_types)]
 mod sys {
     use super::*;
 
@@ -55,6 +55,11 @@ mod sys {
     pub type CFNumberRef = *const c_void;
     pub type CFBooleanRef = *const c_void;
     pub type CFRunLoopRef = *const c_void;
+    pub type CFRunLoopSourceRef = *mut c_void;
+    pub type CFNotificationCenterRef = *const c_void;
+    pub type IONotificationPortRef = *mut c_void;
+    pub type io_object_t = u32;
+    pub type io_connect_t = u32;
     pub type IOHIDManagerRef = *mut c_void;
     pub type IOHIDDeviceRef = *mut c_void;
     pub type IOHIDValueRef = *const c_void;
@@ -79,6 +84,55 @@ mod sys {
     pub const kIOHIDReportTypeOutput: IOHIDReportType = 1;
     pub const kIOHIDRequestTypeListenEvent: IOHIDRequestType = 1;
     pub const kIOHIDAccessTypeGranted: IOHIDAccessType = 0;
+
+    pub const kIOMessageCanSystemSleep: u32 = 0xE000_0270;
+    pub const kIOMessageSystemWillSleep: u32 = 0xE000_0280;
+    pub const kIOMessageSystemHasPoweredOn: u32 = 0xE000_0300;
+    pub const kProcessDictionaryIncludeAllInformationMask: u32 = 0xFFFF_FFFF;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default, PartialEq, Eq)]
+    pub struct ProcessSerialNumber {
+        pub high_long_of_psn: u32,
+        pub low_long_of_psn: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct CGEventTapInformation {
+        pub event_tap_id: u32,
+        pub tap_point: u32,
+        pub options: u32,
+        pub events_of_interest: u64,
+        pub tapping_process: i32,
+        pub process_being_tapped: i32,
+        pub enabled: bool,
+        pub min_usec_latency: f32,
+        pub avg_usec_latency: f32,
+        pub max_usec_latency: f32,
+    }
+
+    pub type CFNotificationCallback = extern "C" fn(
+        center: CFNotificationCenterRef,
+        observer: *mut c_void,
+        name: CFStringRef,
+        object: *const c_void,
+        user_info: CFDictionaryRef,
+    );
+
+    pub type IOHIDDeviceCallback = extern "C" fn(
+        context: *mut c_void,
+        result: IOReturn,
+        sender: *mut c_void,
+        device: IOHIDDeviceRef,
+    );
+
+    pub type IOServiceInterestCallback = extern "C" fn(
+        refcon: *mut c_void,
+        service: io_object_t,
+        message_type: u32,
+        message_argument: *mut c_void,
+    );
 
     pub type IOHIDValueCallback = extern "C" fn(
         context: *mut c_void,
@@ -114,6 +168,8 @@ mod sys {
         pub fn CFBooleanGetTypeID() -> CFTypeID;
         pub fn CFDataGetTypeID() -> CFTypeID;
         pub fn CFArrayGetTypeID() -> CFTypeID;
+        pub fn CFDictionaryGetTypeID() -> CFTypeID;
+        pub fn CFDictionaryGetValue(the_dict: CFDictionaryRef, key: *const c_void) -> *const c_void;
 
         pub fn CFStringCreateWithBytes(
             alloc: CFAllocatorRef,
@@ -162,6 +218,37 @@ mod sys {
         pub fn CFRunLoopGetCurrent() -> CFRunLoopRef;
         pub fn CFRunLoopRunInMode(mode: CFStringRef, seconds: f64, return_after: Boolean) -> i32;
         pub fn CFRunLoopStop(rl: CFRunLoopRef);
+        pub fn CFRunLoopWakeUp(rl: CFRunLoopRef);
+        pub fn CFRunLoopAddSource(
+            rl: CFRunLoopRef,
+            source: CFRunLoopSourceRef,
+            mode: CFStringRef,
+        );
+        pub fn CFRunLoopRemoveSource(
+            rl: CFRunLoopRef,
+            source: CFRunLoopSourceRef,
+            mode: CFStringRef,
+        );
+        pub fn CFNotificationCenterGetDarwinNotifyCenter() -> CFNotificationCenterRef;
+        pub fn CFNotificationCenterAddObserver(
+            center: CFNotificationCenterRef,
+            observer: *const c_void,
+            call_back: CFNotificationCallback,
+            name: CFStringRef,
+            object: *const c_void,
+            suspension_behavior: isize,
+        );
+        pub fn CFNotificationCenterRemoveEveryObserver(
+            center: CFNotificationCenterRef,
+            observer: *const c_void,
+        );
+        pub fn CFNotificationCenterPostNotification(
+            center: CFNotificationCenterRef,
+            name: CFStringRef,
+            object: *const c_void,
+            user_info: CFDictionaryRef,
+            deliver_immediately: Boolean,
+        );
     }
 
     #[link(name = "IOKit", kind = "framework")]
@@ -169,7 +256,27 @@ mod sys {
         pub fn IOHIDCheckAccess(request_type: IOHIDRequestType) -> IOHIDAccessType;
         pub fn IOHIDRequestAccess(request_type: IOHIDRequestType) -> bool;
         pub fn IOHIDManagerCreate(allocator: CFAllocatorRef, options: IOOptionBits) -> IOHIDManagerRef;
-        pub fn IOHIDManagerSetDeviceMatching(manager: IOHIDManagerRef, matching: CFDictionaryRef);
+        pub fn IOHIDManagerSetDeviceMatchingMultiple(manager: IOHIDManagerRef, multiple: CFArrayRef);
+        pub fn IOHIDManagerRegisterDeviceMatchingCallback(
+            manager: IOHIDManagerRef,
+            callback: Option<IOHIDDeviceCallback>,
+            context: *mut c_void,
+        );
+        pub fn IOHIDManagerRegisterDeviceRemovalCallback(
+            manager: IOHIDManagerRef,
+            callback: Option<IOHIDDeviceCallback>,
+            context: *mut c_void,
+        );
+        pub fn IOHIDManagerScheduleWithRunLoop(
+            manager: IOHIDManagerRef,
+            run_loop: CFRunLoopRef,
+            run_loop_mode: CFStringRef,
+        );
+        pub fn IOHIDManagerUnscheduleFromRunLoop(
+            manager: IOHIDManagerRef,
+            run_loop: CFRunLoopRef,
+            run_loop_mode: CFStringRef,
+        );
         pub fn IOHIDManagerCopyDevices(manager: IOHIDManagerRef) -> CFSetRef;
         pub fn IOHIDDeviceOpen(device: IOHIDDeviceRef, options: IOOptionBits) -> IOReturn;
         pub fn IOHIDDeviceClose(device: IOHIDDeviceRef, options: IOOptionBits) -> IOReturn;
@@ -207,6 +314,8 @@ mod sys {
         pub fn IOHIDValueGetIntegerValue(value: IOHIDValueRef) -> CFIndex;
         pub fn IOHIDElementGetUsagePage(element: IOHIDElementRef) -> u32;
         pub fn IOHIDElementGetUsage(element: IOHIDElementRef) -> u32;
+        pub fn IOHIDDeviceGetService(device: IOHIDDeviceRef) -> u32;
+        pub fn IORegistryEntryGetRegistryEntryID(entry: u32, entry_id: *mut u64) -> IOReturn;
 
         pub fn IOHIDEventSystemClientCreate(allocator: CFAllocatorRef) -> IOHIDEventSystemClientRef;
         pub fn IOHIDEventSystemClientCopyServices(client: IOHIDEventSystemClientRef) -> CFArrayRef;
@@ -219,12 +328,64 @@ mod sys {
             key: CFStringRef,
             property: CFTypeRef,
         ) -> Boolean;
+
+        pub fn IORegisterForSystemPower(
+            refcon: *mut c_void,
+            the_port_ref: *mut IONotificationPortRef,
+            callback: IOServiceInterestCallback,
+            notifier: *mut io_object_t,
+        ) -> io_connect_t;
+        pub fn IODeregisterForSystemPower(notifier: *mut io_object_t) -> IOReturn;
+        pub fn IOAllowPowerChange(kernel_port: io_connect_t, notification_id: isize) -> IOReturn;
+        pub fn IONotificationPortGetRunLoopSource(notify: IONotificationPortRef)
+            -> CFRunLoopSourceRef;
+        pub fn IONotificationPortDestroy(notify: IONotificationPortRef);
+    }
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        pub fn CGGetEventTapList(
+            max_number_of_taps: u32,
+            tap_list: *mut CGEventTapInformation,
+            event_tap_count: *mut u32,
+        ) -> i32;
     }
 
     #[link(name = "ApplicationServices", kind = "framework")]
     extern "C" {
         pub fn AXIsProcessTrusted() -> bool;
         pub fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> bool;
+        pub fn GetFrontProcess(psn: *mut ProcessSerialNumber) -> i16;
+        pub fn ProcessInformationCopyDictionary(
+            psn: *const ProcessSerialNumber,
+            info_to_return: u32,
+        ) -> CFDictionaryRef;
+    }
+
+    extern "C" {
+        pub fn flock(fd: i32, operation: i32) -> i32;
+        pub fn malloc_zone_pressure_relief(zone: *mut c_void, goal: usize) -> usize;
+    }
+
+    #[link(name = "objc")]
+    extern "C" {
+        pub fn objc_autoreleasePoolPush() -> *mut c_void;
+        pub fn objc_autoreleasePoolPop(pool: *mut c_void);
+    }
+}
+
+#[inline]
+pub fn with_autorelease_pool<F: FnOnce() -> R, R>(f: F) -> R {
+    #[cfg(target_os = "macos")]
+    {
+        let pool = unsafe { sys::objc_autoreleasePoolPush() };
+        let res = f();
+        unsafe { sys::objc_autoreleasePoolPop(pool) };
+        res
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        f()
     }
 }
 
@@ -435,12 +596,21 @@ pub fn request_accessibility_permission_prompt() -> bool {
 }
 
 pub fn enumerate_real_devices() -> Vec<Block98DeviceInfo> {
+    enumerate_real_devices_impl(true)
+}
+
+pub fn enumerate_real_devices_lite() -> Vec<Block98DeviceInfo> {
+    enumerate_real_devices_impl(false)
+}
+
+fn enumerate_real_devices_impl(include_descriptors: bool) -> Vec<Block98DeviceInfo> {
     #[cfg(not(target_os = "macos"))]
     {
+        let _ = include_descriptors;
         Vec::new()
     }
     #[cfg(target_os = "macos")]
-    unsafe {
+    with_autorelease_pool(|| unsafe {
         // Use kIOHIDManagerOptionIndependentDevices (0x08) and enumerate directly via
         // IOHIDManagerCopyDevices without IOHIDManagerOpen so unprivileged GUI bundles can
         // discover Block98@Lofree before Input Monitoring TCC is granted.
@@ -448,7 +618,7 @@ pub fn enumerate_real_devices() -> Vec<Block98DeviceInfo> {
         if mgr.is_null() {
             return Vec::new();
         }
-        sys::IOHIDManagerSetDeviceMatching(mgr, ptr::null());
+        set_block98_hid_matching(mgr);
         let set = sys::IOHIDManagerCopyDevices(mgr);
         if set.is_null() {
             sys::CFRelease(mgr);
@@ -486,9 +656,13 @@ pub fn enumerate_real_devices() -> Vec<Block98DeviceInfo> {
             let max_in = dev_i64(dev, "MaxInputReportSize").unwrap_or(0) as i32;
             let max_out = dev_i64(dev, "MaxOutputReportSize").unwrap_or(0) as i32;
             let max_feat = dev_i64(dev, "MaxFeatureReportSize").unwrap_or(0) as i32;
-            let desc_decoded = dev_bytes(dev, "ReportDescriptor")
-                .as_deref()
-                .map(decode_report_descriptor);
+            let desc_decoded = if include_descriptors {
+                dev_bytes(dev, "ReportDescriptor")
+                    .as_deref()
+                    .map(decode_report_descriptor)
+            } else {
+                None
+            };
 
             let has_ff02 = usage_page == 0xFF02
                 || desc_decoded
@@ -529,14 +703,16 @@ pub fn enumerate_real_devices() -> Vec<Block98DeviceInfo> {
             if has_ff02 {
                 entry.has_vendor_ff02 = true;
             }
-            entry.interfaces.push(HidInterfaceSummary {
-                usage_page,
-                usage,
-                max_input_report_size: max_in,
-                max_output_report_size: max_out,
-                max_feature_report_size: max_feat,
-                descriptor: desc_decoded,
-            });
+            if include_descriptors {
+                entry.interfaces.push(HidInterfaceSummary {
+                    usage_page,
+                    usage,
+                    max_input_report_size: max_in,
+                    max_output_report_size: max_out,
+                    max_feature_report_size: max_feat,
+                    descriptor: desc_decoded,
+                });
+            }
         }
 
         sys::CFRelease(set);
@@ -550,7 +726,7 @@ pub fn enumerate_real_devices() -> Vec<Block98DeviceInfo> {
             TransportKind::UsbWired => 2,
         });
         devices
-    }
+    })
 }
 
 #[cfg(target_os = "macos")]
@@ -797,6 +973,101 @@ pub fn apply_service_settings(
     }
 }
 
+/// Verifies whether live `IOHIDServiceClient` properties on macOS still match the active
+/// profile (detects Bluetooth / macOS sleep resets where a new HID service is recreated
+/// under the same `LocationID`).
+pub fn verify_service_settings(
+    device: &Block98DeviceInfo,
+    fkey_mode: FKeyMode,
+    mappings: &[KernelKeyMappingPair],
+) -> bool {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (device, fkey_mode, mappings);
+        true
+    }
+    #[cfg(target_os = "macos")]
+    unsafe {
+        let mut found_any = false;
+        let mut all_match = true;
+        with_matching_block98_services(
+            Some(device.transport),
+            Some(device.location_id),
+            |svc| {
+                found_any = true;
+                if svc_i64(svc, "HIDFKeyMode") != Some(fkey_mode as i64) {
+                    all_match = false;
+                    return;
+                }
+
+                let map_key = cf_str("UserKeyMapping");
+                let val = sys::IOHIDServiceClientCopyProperty(svc, map_key);
+                sys::CFRelease(map_key);
+
+                if mappings.is_empty() {
+                    if !val.is_null() {
+                        if sys::CFGetTypeID(val) == sys::CFArrayGetTypeID()
+                            && sys::CFArrayGetCount(val) != 0
+                        {
+                            all_match = false;
+                        }
+                        sys::CFRelease(val);
+                    }
+                    return;
+                }
+
+                if val.is_null() || sys::CFGetTypeID(val) != sys::CFArrayGetTypeID() {
+                    if !val.is_null() {
+                        sys::CFRelease(val);
+                    }
+                    all_match = false;
+                    return;
+                }
+
+                let count = sys::CFArrayGetCount(val);
+                if count as usize != mappings.len() {
+                    sys::CFRelease(val);
+                    all_match = false;
+                    return;
+                }
+
+                let src_key = cf_str("HIDKeyboardModifierMappingSrc");
+                let dst_key = cf_str("HIDKeyboardModifierMappingDst");
+                let mut current_pairs: Vec<(u64, u64)> = Vec::with_capacity(count as usize);
+                for idx in 0..count {
+                    let elem = sys::CFArrayGetValueAtIndex(val, idx);
+                    if elem.is_null() || sys::CFGetTypeID(elem) != sys::CFDictionaryGetTypeID() {
+                        all_match = false;
+                        break;
+                    }
+                    let s_ref = sys::CFDictionaryGetValue(elem, src_key as *const c_void);
+                    let d_ref = sys::CFDictionaryGetValue(elem, dst_key as *const c_void);
+                    match (cf_to_i64(s_ref), cf_to_i64(d_ref)) {
+                        (Some(s), Some(d)) => current_pairs.push((s as u64, d as u64)),
+                        _ => {
+                            all_match = false;
+                            break;
+                        }
+                    }
+                }
+                sys::CFRelease(src_key);
+                sys::CFRelease(dst_key);
+                sys::CFRelease(val);
+
+                if all_match {
+                    for pair in mappings {
+                        if !current_pairs.contains(&(pair.src, pair.dst)) {
+                            all_match = false;
+                            break;
+                        }
+                    }
+                }
+            },
+        );
+        found_any && all_match
+    }
+}
+
 /// Safe read-only Compx `0xFF02` vendor channel probe for USB / 2.4GHz connections.
 pub fn probe_compx_vendor_channel(device: &Block98DeviceInfo) -> HardwareProbeResult {
     if !device.has_vendor_ff02 {
@@ -837,7 +1108,7 @@ pub fn probe_compx_vendor_channel(device: &Block98DeviceInfo) -> HardwareProbeRe
                 summary: "Không khởi tạo được IOHIDManager.".to_string(),
             };
         }
-        sys::IOHIDManagerSetDeviceMatching(mgr, ptr::null());
+        set_block98_hid_matching(mgr);
         let set = sys::IOHIDManagerCopyDevices(mgr);
         let mut target_dev: sys::IOHIDDeviceRef = ptr::null_mut();
         if !set.is_null() {
@@ -989,23 +1260,51 @@ pub fn probe_compx_vendor_channel(device: &Block98DeviceInfo) -> HardwareProbeRe
 /// Shared state updated in real time by the non-seizing `IOHIDDevice` input value monitor.
 pub struct LiveHidMonitorState {
     pub running: AtomicBool,
+    pub record_samples: AtomicBool,
+    pub device_generation: AtomicU64,
     pub last_block98_event_epoch_ns: AtomicU64,
     pub last_block98_usage: AtomicU64,
     pub seq: AtomicU64,
     pub recent_events: Mutex<VecDeque<KeyEventSample>>,
+    pub notify_run_loop: AtomicUsize,
     last_press_by_usage: Mutex<BTreeMap<u32, u64>>,
 }
 
 impl LiveHidMonitorState {
     pub fn new() -> Arc<Self> {
+        Self::new_with_recording(true)
+    }
+
+    pub fn new_with_recording(record_samples: bool) -> Arc<Self> {
         Arc::new(Self {
             running: AtomicBool::new(false),
+            record_samples: AtomicBool::new(record_samples),
+            device_generation: AtomicU64::new(0),
             last_block98_event_epoch_ns: AtomicU64::new(0),
             last_block98_usage: AtomicU64::new(0),
             seq: AtomicU64::new(0),
-            recent_events: Mutex::new(VecDeque::with_capacity(64)),
+            recent_events: Mutex::new(if record_samples {
+                VecDeque::with_capacity(64)
+            } else {
+                VecDeque::new()
+            }),
+            notify_run_loop: AtomicUsize::new(0),
             last_press_by_usage: Mutex::new(BTreeMap::new()),
         })
+    }
+
+    pub fn set_notify_run_loop(&self, rl: usize) {
+        self.notify_run_loop.store(rl, Ordering::Release);
+    }
+
+    fn wake_notify_run_loop(&self) {
+        #[cfg(target_os = "macos")]
+        {
+            let rl = self.notify_run_loop.load(Ordering::Acquire);
+            if rl != 0 {
+                unsafe { sys::CFRunLoopStop(rl as sys::CFRunLoopRef) };
+            }
+        }
     }
 
     pub fn was_recent_block98_activity(&self, window_ms: u64) -> bool {
@@ -1054,9 +1353,13 @@ impl HidInputMonitor {
             let stop = Arc::clone(&stop_flag);
             let rl_slot = Arc::clone(&run_loop);
             let st = Arc::clone(&state);
-            Some(thread::spawn(move || {
-                run_hid_monitor_loop(target_device, stop, rl_slot, st);
-            }))
+            thread::Builder::new()
+                .name("b98-hid".into())
+                .stack_size(128 * 1024)
+                .spawn(move || {
+                    run_hid_monitor_loop(target_device, stop, rl_slot, st);
+                })
+                .ok()
         };
         #[cfg(not(target_os = "macos"))]
         let thread = {
@@ -1097,6 +1400,67 @@ impl Drop for HidInputMonitor {
 }
 
 #[cfg(target_os = "macos")]
+unsafe fn set_block98_hid_matching(mgr: sys::IOHIDManagerRef) {
+    let vid_key = cf_str("VendorID");
+    let pid_key = cf_str("ProductID");
+    let prod_key = cf_str("Product");
+
+    let vid_val = LOFREE_VID_APPLE_COMPAT as i64;
+    let pid_val = LOFREE_PID_APPLE_COMPAT as i64;
+    let v_num = sys::CFNumberCreate(
+        sys::kCFAllocatorDefault,
+        sys::kCFNumberSInt64Type,
+        &vid_val as *const i64 as *const c_void,
+    );
+    let p_num = sys::CFNumberCreate(
+        sys::kCFAllocatorDefault,
+        sys::kCFNumberSInt64Type,
+        &pid_val as *const i64 as *const c_void,
+    );
+    let keys1 = [vid_key as *const c_void, pid_key as *const c_void];
+    let vals1 = [v_num as *const c_void, p_num as *const c_void];
+    let dict1 = sys::CFDictionaryCreate(
+        sys::kCFAllocatorDefault,
+        keys1.as_ptr(),
+        vals1.as_ptr(),
+        2,
+        &sys::kCFTypeDictionaryKeyCallBacks,
+        &sys::kCFTypeDictionaryValueCallBacks,
+    );
+    sys::CFRelease(v_num);
+    sys::CFRelease(p_num);
+
+    let prod_val = cf_str("Block98@Lofree");
+    let keys2 = [prod_key as *const c_void];
+    let vals2 = [prod_val as *const c_void];
+    let dict2 = sys::CFDictionaryCreate(
+        sys::kCFAllocatorDefault,
+        keys2.as_ptr(),
+        vals2.as_ptr(),
+        1,
+        &sys::kCFTypeDictionaryKeyCallBacks,
+        &sys::kCFTypeDictionaryValueCallBacks,
+    );
+    sys::CFRelease(prod_val);
+
+    let dicts = [dict1 as *const c_void, dict2 as *const c_void];
+    let arr = sys::CFArrayCreate(
+        sys::kCFAllocatorDefault,
+        dicts.as_ptr(),
+        2,
+        &sys::kCFTypeArrayCallBacks,
+    );
+    sys::IOHIDManagerSetDeviceMatchingMultiple(mgr, arr);
+
+    sys::CFRelease(arr);
+    sys::CFRelease(dict1);
+    sys::CFRelease(dict2);
+    sys::CFRelease(vid_key);
+    sys::CFRelease(pid_key);
+    sys::CFRelease(prod_key);
+}
+
+#[cfg(target_os = "macos")]
 fn run_hid_monitor_loop(
     target_device: Option<Block98DeviceInfo>,
     stop_flag: Arc<AtomicBool>,
@@ -1114,7 +1478,28 @@ fn run_hid_monitor_loop(
         if mgr.is_null() {
             return;
         }
-        sys::IOHIDManagerSetDeviceMatching(mgr, ptr::null());
+        set_block98_hid_matching(mgr);
+
+        struct MonitorHotplugCtx {
+            dirty: AtomicBool,
+            rl: sys::CFRunLoopRef,
+        }
+
+        extern "C" fn on_device_changed(
+            context: *mut c_void,
+            _result: sys::IOReturn,
+            _sender: *mut c_void,
+            _device: sys::IOHIDDeviceRef,
+        ) {
+            if context.is_null() {
+                return;
+            }
+            let ctx = unsafe { &*(context as *const MonitorHotplugCtx) };
+            ctx.dirty.store(true, Ordering::Release);
+            if !ctx.rl.is_null() {
+                unsafe { sys::CFRunLoopStop(ctx.rl) };
+            }
+        }
 
         extern "C" fn on_input_value(
             context: *mut c_void,
@@ -1143,13 +1528,17 @@ fn run_hid_monitor_loop(
             let int_val = unsafe { sys::IOHIDValueGetIntegerValue(value) };
             let pressed = int_val != 0;
             let now_ns = now_epoch_ns();
-            let now_ms = now_ns / 1_000_000;
 
             st.last_block98_event_epoch_ns
                 .store(now_ns, Ordering::Relaxed);
             st.last_block98_usage
                 .store(((usage_page as u64) << 32) | (usage_id as u64), Ordering::Relaxed);
 
+            if !st.record_samples.load(Ordering::Relaxed) {
+                return;
+            }
+
+            let now_ms = now_ns / 1_000_000;
             let mut interval_ms = 0u64;
             let mut chatter_warning = false;
             if pressed {
@@ -1176,13 +1565,71 @@ fn run_hid_monitor_loop(
             });
         }
 
+        extern "C" fn on_input_report(
+            context: *mut c_void,
+            _result: sys::IOReturn,
+            _sender: *mut c_void,
+            _report_type: sys::IOHIDReportType,
+            report_id: u32,
+            report: *mut u8,
+            len: sys::CFIndex,
+        ) {
+            if context.is_null() || report.is_null() || len <= 0 {
+                return;
+            }
+            // Skip mouse collection reports (ID 5); count physical keyboard/consumer presses.
+            if report_id == 5 {
+                return;
+            }
+            let slice = unsafe { std::slice::from_raw_parts(report, len as usize) };
+            let payload = if report_id != 0 && slice.len() > 1 && slice[0] == report_id as u8 {
+                &slice[1..]
+            } else {
+                slice
+            };
+            if payload.iter().any(|&b| b != 0) {
+                let st = unsafe { &*(context as *const LiveHidMonitorState) };
+                st.last_block98_event_epoch_ns
+                    .store(now_epoch_ns(), Ordering::Relaxed);
+            }
+        }
+
+        let record_samples = state.record_samples.load(Ordering::Relaxed);
+        let mut report_buf = [0u8; 64];
+
         let rl = sys::CFRunLoopGetCurrent();
         *run_loop_slot.lock().unwrap() = rl as usize;
         let ctx_ptr = Arc::as_ptr(&state) as *mut c_void;
+        let mut hotplug_ctx = MonitorHotplugCtx {
+            dirty: AtomicBool::new(false),
+            rl,
+        };
+        let hotplug_ptr = &mut hotplug_ctx as *mut MonitorHotplugCtx as *mut c_void;
+        sys::IOHIDManagerRegisterDeviceMatchingCallback(mgr, Some(on_device_changed), hotplug_ptr);
+        sys::IOHIDManagerRegisterDeviceRemovalCallback(mgr, Some(on_device_changed), hotplug_ptr);
+        sys::IOHIDManagerScheduleWithRunLoop(mgr, rl, sys::kCFRunLoopDefaultMode);
 
-        let refresh_opened_devices = |opened: &mut Vec<sys::IOHIDDeviceRef>| {
+        struct OpenedHidDevice {
+            dev: sys::IOHIDDeviceRef,
+            reg_id: u64,
+        }
+
+        unsafe fn hid_device_reg_id(d: sys::IOHIDDeviceRef) -> u64 {
+            let svc = sys::IOHIDDeviceGetService(d);
+            if svc == 0 {
+                return d as usize as u64;
+            }
+            let mut reg_id: u64 = 0;
+            if sys::IORegistryEntryGetRegistryEntryID(svc, &mut reg_id) == 0 && reg_id != 0 {
+                reg_id
+            } else {
+                d as usize as u64
+            }
+        }
+
+        let mut refresh_opened_devices = |opened: &mut Vec<OpenedHidDevice>| {
             let set = sys::IOHIDManagerCopyDevices(mgr);
-            let mut matched_ptrs: Vec<sys::IOHIDDeviceRef> = Vec::new();
+            let mut matched: Vec<(sys::IOHIDDeviceRef, u64)> = Vec::new();
             if !set.is_null() {
                 let count = sys::CFSetGetCount(set);
                 let mut vals = vec![ptr::null::<c_void>(); count as usize];
@@ -1209,57 +1656,93 @@ fn run_hid_monitor_loop(
                             continue;
                         }
                     }
-                    matched_ptrs.push(d);
+                    matched.push((d, hid_device_reg_id(d)));
                 }
             }
 
-            // Close and unschedule handles that disappeared (e.g. BLE sleep/re-pair)
-            opened.retain(|&existing| {
-                if matched_ptrs.contains(&existing) {
+            // Close and unschedule handles whose IOKit RegistryID disappeared (BLE sleep/wake)
+            opened.retain(|existing| {
+                if matched.iter().any(|&(_, rid)| rid == existing.reg_id) {
                     true
                 } else {
-                    sys::IOHIDDeviceUnscheduleFromRunLoop(existing, rl, sys::kCFRunLoopDefaultMode);
-                    sys::IOHIDDeviceClose(existing, 0);
-                    sys::CFRelease(existing as sys::CFTypeRef);
+                    sys::IOHIDDeviceUnscheduleFromRunLoop(
+                        existing.dev,
+                        rl,
+                        sys::kCFRunLoopDefaultMode,
+                    );
+                    sys::IOHIDDeviceClose(existing.dev, 0);
+                    sys::CFRelease(existing.dev as sys::CFTypeRef);
                     false
                 }
             });
 
-            // Open and schedule newly appeared matching handles
-            for d in matched_ptrs {
-                if !opened.contains(&d) && sys::IOHIDDeviceOpen(d, 0) == sys::kIOReturnSuccess {
+            // Open and schedule newly appeared matching handles (track by RegistryID, not pointer)
+            let mut opened_new = false;
+            for (d, reg_id) in matched {
+                if !opened.iter().any(|e| e.reg_id == reg_id)
+                    && sys::IOHIDDeviceOpen(d, 0) == sys::kIOReturnSuccess
+                {
                     sys::CFRetain(d as sys::CFTypeRef);
-                    sys::IOHIDDeviceRegisterInputValueCallback(d, Some(on_input_value), ctx_ptr);
+                    if record_samples {
+                        sys::IOHIDDeviceRegisterInputValueCallback(d, Some(on_input_value), ctx_ptr);
+                    } else {
+                        sys::IOHIDDeviceRegisterInputReportCallback(
+                            d,
+                            report_buf.as_mut_ptr(),
+                            report_buf.len() as sys::CFIndex,
+                            Some(on_input_report),
+                            ctx_ptr,
+                        );
+                    }
                     sys::IOHIDDeviceScheduleWithRunLoop(d, rl, sys::kCFRunLoopDefaultMode);
-                    opened.push(d);
+                    opened.push(OpenedHidDevice { dev: d, reg_id });
+                    opened_new = true;
                 }
+            }
+            if opened_new {
+                state.device_generation.fetch_add(1, Ordering::Relaxed);
+                state.wake_notify_run_loop();
+                trim_malloc_memory();
             }
 
             if !set.is_null() {
                 sys::CFRelease(set);
             }
-            state.running.store(!opened.is_empty(), Ordering::Relaxed);
+            let now_running = !opened.is_empty();
+            let prev_running = state.running.swap(now_running, Ordering::Relaxed);
+            if prev_running != now_running {
+                state.wake_notify_run_loop();
+            }
         };
 
-        let mut opened_devs: Vec<sys::IOHIDDeviceRef> = Vec::new();
-        refresh_opened_devices(&mut opened_devs);
+        let mut opened_devs: Vec<OpenedHidDevice> = Vec::new();
+        with_autorelease_pool(|| refresh_opened_devices(&mut opened_devs));
 
-        let mut loop_ticks = 0u32;
+        let mut idle_ticks = 0u32;
         while !stop_flag.load(Ordering::Relaxed) {
-            sys::CFRunLoopRunInMode(sys::kCFRunLoopDefaultMode, 0.2, 0);
-            loop_ticks = loop_ticks.wrapping_add(1);
-            if loop_ticks % 5 == 0 {
-                refresh_opened_devices(&mut opened_devs);
+            sys::CFRunLoopRunInMode(sys::kCFRunLoopDefaultMode, 5.0, 0);
+            if stop_flag.load(Ordering::Relaxed) {
+                break;
+            }
+            idle_ticks = idle_ticks.wrapping_add(1);
+            if hotplug_ctx.dirty.swap(false, Ordering::AcqRel)
+                || (opened_devs.is_empty() && idle_ticks % 6 == 0)
+            {
+                with_autorelease_pool(|| refresh_opened_devices(&mut opened_devs));
+                trim_malloc_memory();
             }
             let _ = Instant::now();
         }
 
         state.running.store(false, Ordering::Relaxed);
         *run_loop_slot.lock().unwrap() = 0;
-        for d in opened_devs {
-            sys::IOHIDDeviceUnscheduleFromRunLoop(d, rl, sys::kCFRunLoopDefaultMode);
-            sys::IOHIDDeviceClose(d, 0);
-            sys::CFRelease(d as sys::CFTypeRef);
+        sys::IOHIDManagerRegisterDeviceMatchingCallback(mgr, None, ptr::null_mut());
+        sys::IOHIDManagerRegisterDeviceRemovalCallback(mgr, None, ptr::null_mut());
+        sys::IOHIDManagerUnscheduleFromRunLoop(mgr, rl, sys::kCFRunLoopDefaultMode);
+        for entry in opened_devs {
+            sys::IOHIDDeviceUnscheduleFromRunLoop(entry.dev, rl, sys::kCFRunLoopDefaultMode);
+            sys::IOHIDDeviceClose(entry.dev, 0);
+            sys::CFRelease(entry.dev as sys::CFTypeRef);
         }
         sys::CFRelease(mgr);
     }
@@ -1278,7 +1761,7 @@ pub fn pulse_keyboard_leds(device: &Block98DeviceInfo, bitmask: u8) -> Result<()
         if mgr.is_null() {
             return Err(HidError::NotFound);
         }
-        sys::IOHIDManagerSetDeviceMatching(mgr, ptr::null());
+        set_block98_hid_matching(mgr);
         let set = sys::IOHIDManagerCopyDevices(mgr);
         let mut target: sys::IOHIDDeviceRef = ptr::null_mut();
         if !set.is_null() {
@@ -1345,5 +1828,360 @@ pub fn pulse_keyboard_leds(device: &Block98DeviceInfo, bitmask: u8) -> Result<()
             return Err(HidError::IoReturn(res));
         }
         Ok(())
+    }
+}
+
+pub fn trim_malloc_memory() {
+    #[cfg(target_os = "macos")]
+    unsafe {
+        sys::malloc_zone_pressure_relief(ptr::null_mut(), 0);
+    }
+}
+
+pub fn driver_lock_path() -> Option<std::path::PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    Some(
+        std::path::PathBuf::from(home)
+            .join("Library")
+            .join("Application Support")
+            .join("LofreeBlock98Studio")
+            .join("driver.lock"),
+    )
+}
+
+pub struct DriverLockGuard {
+    _file: std::fs::File,
+}
+
+pub fn acquire_driver_lock() -> Option<DriverLockGuard> {
+    use std::io::{Seek, Write};
+    use std::os::fd::AsRawFd;
+
+    let path = driver_lock_path()?;
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .ok()?;
+    let rc = unsafe { sys::flock(file.as_raw_fd(), 0x02 | 0x04) };
+    if rc != 0 {
+        return None;
+    }
+    let _ = file.set_len(0);
+    let _ = file.seek(std::io::SeekFrom::Start(0));
+    let _ = writeln!(file, "{}", std::process::id());
+    let _ = file.flush();
+    Some(DriverLockGuard { _file: file })
+}
+
+pub fn read_background_driver_pid() -> Option<i32> {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+
+    let path = driver_lock_path()?;
+    if !path.exists() {
+        return None;
+    }
+    let mut file = std::fs::OpenOptions::new().read(true).open(&path).ok()?;
+    let fd = file.as_raw_fd();
+    if unsafe { sys::flock(fd, 0x02 | 0x04) } == 0 {
+        unsafe { sys::flock(fd, 0x08) };
+        return None;
+    }
+    let mut buf = String::new();
+    let _ = file.read_to_string(&mut buf);
+    Some(buf.trim().parse::<i32>().unwrap_or(0))
+}
+
+pub fn is_background_driver_running() -> bool {
+    read_background_driver_pid().is_some()
+}
+
+pub fn has_active_event_tap_for_pid(pid: i32) -> bool {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = pid;
+        false
+    }
+    #[cfg(target_os = "macos")]
+    unsafe {
+        if pid <= 0 {
+            return false;
+        }
+        let mut count: u32 = 0;
+        if sys::CGGetEventTapList(0, ptr::null_mut(), &mut count) != 0 || count == 0 {
+            return false;
+        }
+        let mut list = vec![sys::CGEventTapInformation::default(); count as usize];
+        if sys::CGGetEventTapList(count, list.as_mut_ptr(), &mut count) != 0 {
+            return false;
+        }
+        list.into_iter()
+            .take(count as usize)
+            .any(|t| t.tapping_process == pid && t.enabled)
+    }
+}
+
+pub const DARWIN_NOTIFY_RELOAD: &str = "com.lofree.block98studio.reload";
+pub const DARWIN_NOTIFY_QUIT_DRIVER: &str = "com.lofree.block98studio.quit_driver";
+
+pub fn post_darwin_notification(name: &str) -> bool {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = name;
+        false
+    }
+    #[cfg(target_os = "macos")]
+    unsafe {
+        let center = sys::CFNotificationCenterGetDarwinNotifyCenter();
+        if center.is_null() {
+            return false;
+        }
+        let cf_name = cf_str(name);
+        if cf_name.is_null() {
+            return false;
+        }
+        sys::CFNotificationCenterPostNotification(center, cf_name, ptr::null(), ptr::null(), 1);
+        sys::CFRelease(cf_name);
+        true
+    }
+}
+
+pub fn frontmost_psn_u64() -> Option<u64> {
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+    #[cfg(target_os = "macos")]
+    unsafe {
+        let mut psn = sys::ProcessSerialNumber::default();
+        if sys::GetFrontProcess(&mut psn) == 0 {
+            Some(((psn.high_long_of_psn as u64) << 32) | (psn.low_long_of_psn as u64))
+        } else {
+            None
+        }
+    }
+}
+
+pub fn frontmost_bundle_id() -> Option<String> {
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+    #[cfg(target_os = "macos")]
+    unsafe {
+        let mut psn = sys::ProcessSerialNumber::default();
+        if sys::GetFrontProcess(&mut psn) != 0 {
+            return None;
+        }
+        let dict = sys::ProcessInformationCopyDictionary(
+            &psn,
+            sys::kProcessDictionaryIncludeAllInformationMask,
+        );
+        if dict.is_null() {
+            return None;
+        }
+        let key = cf_str("CFBundleIdentifier");
+        let val = sys::CFDictionaryGetValue(dict, key as *const c_void);
+        let out = cf_to_string(val);
+        sys::CFRelease(key);
+        sys::CFRelease(dict);
+        out
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub struct DaemonRunLoopSupport {
+    _reload_flag: Arc<AtomicBool>,
+    _wake_flag: Arc<AtomicBool>,
+    _stop_flag: Arc<AtomicBool>,
+    observer_box: *mut DaemonCallbackCtx,
+    power_notifier: sys::io_object_t,
+    power_port: sys::IONotificationPortRef,
+    power_source: sys::CFRunLoopSourceRef,
+    main_rl: sys::CFRunLoopRef,
+}
+
+#[cfg(target_os = "macos")]
+struct DaemonCallbackCtx {
+    reload_flag: Arc<AtomicBool>,
+    wake_flag: Arc<AtomicBool>,
+    stop_flag: Arc<AtomicBool>,
+    rl: sys::CFRunLoopRef,
+    root_port: sys::io_connect_t,
+}
+
+#[cfg(target_os = "macos")]
+impl DaemonRunLoopSupport {
+    pub fn current_run_loop_raw() -> usize {
+        unsafe { sys::CFRunLoopGetCurrent() as usize }
+    }
+
+    pub fn current_run_loop_wake() {
+        unsafe {
+            let rl = sys::CFRunLoopGetCurrent();
+            sys::CFRunLoopRunInMode(sys::kCFRunLoopDefaultMode, 0.0, 0);
+            sys::CFRunLoopWakeUp(rl);
+        }
+    }
+
+    pub fn run_loop_wait(seconds: f64) {
+        unsafe {
+            sys::CFRunLoopRunInMode(sys::kCFRunLoopDefaultMode, seconds, 0);
+        }
+    }
+
+    pub fn install(
+        reload_flag: Arc<AtomicBool>,
+        wake_flag: Arc<AtomicBool>,
+        stop_flag: Arc<AtomicBool>,
+    ) -> Self {
+        unsafe {
+            let rl = sys::CFRunLoopGetCurrent();
+            let ctx = Box::new(DaemonCallbackCtx {
+                reload_flag: Arc::clone(&reload_flag),
+                wake_flag: Arc::clone(&wake_flag),
+                stop_flag: Arc::clone(&stop_flag),
+                rl,
+                root_port: 0,
+            });
+            let ctx_ptr = Box::into_raw(ctx);
+
+            extern "C" fn on_reload(
+                _center: sys::CFNotificationCenterRef,
+                observer: *mut c_void,
+                _name: sys::CFStringRef,
+                _object: *const c_void,
+                _user_info: sys::CFDictionaryRef,
+            ) {
+                if observer.is_null() {
+                    return;
+                }
+                let ctx = unsafe { &*(observer as *const DaemonCallbackCtx) };
+                ctx.reload_flag.store(true, Ordering::Release);
+                unsafe { sys::CFRunLoopStop(ctx.rl) };
+            }
+
+            extern "C" fn on_quit(
+                _center: sys::CFNotificationCenterRef,
+                observer: *mut c_void,
+                _name: sys::CFStringRef,
+                _object: *const c_void,
+                _user_info: sys::CFDictionaryRef,
+            ) {
+                if observer.is_null() {
+                    return;
+                }
+                let ctx = unsafe { &*(observer as *const DaemonCallbackCtx) };
+                ctx.stop_flag.store(true, Ordering::Release);
+                unsafe { sys::CFRunLoopStop(ctx.rl) };
+            }
+
+            extern "C" fn on_power(
+                refcon: *mut c_void,
+                _service: sys::io_object_t,
+                message_type: u32,
+                message_argument: *mut c_void,
+            ) {
+                if refcon.is_null() {
+                    return;
+                }
+                let ctx = unsafe { &*(refcon as *const DaemonCallbackCtx) };
+                if message_type == sys::kIOMessageCanSystemSleep
+                    || message_type == sys::kIOMessageSystemWillSleep
+                {
+                    if ctx.root_port != 0 {
+                        unsafe { sys::IOAllowPowerChange(ctx.root_port, message_argument as isize) };
+                    }
+                } else if message_type == sys::kIOMessageSystemHasPoweredOn {
+                    ctx.wake_flag.store(true, Ordering::Release);
+                    unsafe { sys::CFRunLoopStop(ctx.rl) };
+                }
+            }
+
+            let center = sys::CFNotificationCenterGetDarwinNotifyCenter();
+            if !center.is_null() {
+                let n_reload = cf_str(DARWIN_NOTIFY_RELOAD);
+                let n_quit = cf_str(DARWIN_NOTIFY_QUIT_DRIVER);
+                sys::CFNotificationCenterAddObserver(
+                    center,
+                    ctx_ptr as *const c_void,
+                    on_reload,
+                    n_reload,
+                    ptr::null(),
+                    4, // CFNotificationSuspensionBehaviorDeliverImmediately
+                );
+                sys::CFNotificationCenterAddObserver(
+                    center,
+                    ctx_ptr as *const c_void,
+                    on_quit,
+                    n_quit,
+                    ptr::null(),
+                    4,
+                );
+                sys::CFRelease(n_reload);
+                sys::CFRelease(n_quit);
+            }
+
+            let mut power_port: sys::IONotificationPortRef = ptr::null_mut();
+            let mut power_notifier: sys::io_object_t = 0;
+            let root_port = sys::IORegisterForSystemPower(
+                ctx_ptr as *mut c_void,
+                &mut power_port,
+                on_power,
+                &mut power_notifier,
+            );
+            (*ctx_ptr).root_port = root_port;
+            let mut power_source: sys::CFRunLoopSourceRef = ptr::null_mut();
+            if root_port != 0 && !power_port.is_null() {
+                power_source = sys::IONotificationPortGetRunLoopSource(power_port);
+                if !power_source.is_null() {
+                    sys::CFRunLoopAddSource(rl, power_source, sys::kCFRunLoopDefaultMode);
+                }
+            }
+
+            Self {
+                _reload_flag: reload_flag,
+                _wake_flag: wake_flag,
+                _stop_flag: stop_flag,
+                observer_box: ctx_ptr,
+                power_notifier,
+                power_port,
+                power_source,
+                main_rl: rl,
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for DaemonRunLoopSupport {
+    fn drop(&mut self) {
+        unsafe {
+            let center = sys::CFNotificationCenterGetDarwinNotifyCenter();
+            if !center.is_null() && !self.observer_box.is_null() {
+                sys::CFNotificationCenterRemoveEveryObserver(
+                    center,
+                    self.observer_box as *const c_void,
+                );
+            }
+            if !self.power_source.is_null() {
+                sys::CFRunLoopRemoveSource(self.main_rl, self.power_source, sys::kCFRunLoopDefaultMode);
+            }
+            if self.power_notifier != 0 {
+                sys::IODeregisterForSystemPower(&mut self.power_notifier);
+            }
+            if !self.power_port.is_null() {
+                sys::IONotificationPortDestroy(self.power_port);
+            }
+            if !self.observer_box.is_null() {
+                drop(Box::from_raw(self.observer_box));
+                self.observer_box = ptr::null_mut();
+            }
+        }
     }
 }

@@ -12,6 +12,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "block98-driver"
+version = "0.1.0"
+dependencies = [
+ "block98-hid",
+ "block98-protocol",
+]
+
+[[package]]
 name = "block98-ffi"
 version = "0.1.0"
 dependencies = [
